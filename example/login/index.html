@@ -7,7 +7,7 @@
 </head>
 <body>
   {% if exists("user") %}
-  Hi, {{ user.realname }}
+  Hi, {{ escape(user.realname) }}
   <form action="/logout" method="post"> 
     <input type="submit" value="Logout"><br>
   </form>

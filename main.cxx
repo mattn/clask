@@ -29,9 +29,13 @@ int main() {
     resp.set_header("content-disposition", "attachment; filename=README.md");
     std::ifstream is("README.md", std::ios::in | std::ios::binary);
     char buf[BUFSIZ];
-    while (!is.eof()) {
-      auto size = is.read(buf, sizeof(buf)).gcount();
-      resp.write(buf, (size_t) size);
+    while (resp.good()) {
+      is.read(buf, sizeof(buf));
+      auto size = is.gcount();
+      if (size > 0) {
+        resp.write(buf, (size_t) size);
+      }
+      if (!is) break;
     }
     resp.end();
   });

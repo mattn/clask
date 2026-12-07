@@ -12,7 +12,7 @@ window.addEventListener('DOMContentLoaded', function() {
     for (let item of json) {
       let e = document.createElement('li');
       let a = document.createElement('a');
-      a.href = '/files/' + item;
+      a.href = '/files/' + encodeURIComponent(item);
       a.textContent = item;
       e.appendChild(a);
       dom.appendChild(e);

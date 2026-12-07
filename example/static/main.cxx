@@ -6,13 +6,12 @@ int main() {
   s.static_dir("/", "./public");
   s.GET("/api", [](clask::response_writer& resp, clask::request&) {
     resp.set_header("content-type", "application/json");
-    time_t t;
-    struct tm* tm;
-    std::time(&t);
-    tm = std::gmtime(&t);
+    time_t t = std::time(nullptr);
+    std::tm tm{};
+    clask::safe_gmtime(t, tm);
     std::stringstream date;
     date <<  R"({"time": ")"
-      << std::put_time(tm, "%a, %d %B %Y %H:%M:%S GMT")
+      << std::put_time(&tm, "%a, %d %B %Y %H:%M:%S GMT")
       << R"("})";
     resp.write(date.str());
     resp.end();
