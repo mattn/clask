@@ -1944,6 +1944,303 @@ void test_clask_reverse_proxy_errors() {
   _ok(matched, "QUERY is routed");
 }
 
+void test_clask_overlong_utf8_and_path_traversal() {
+  // Overlong UTF-8 must never decode to ASCII '.', '/', or NUL.
+  {
+    auto w1 = clask::to_wstring("\xC0\xAE\xC0\xAE");
+    _ok(w1.find(L'.') == std::wstring::npos, "2-byte overlong dot rejected");
+    auto w2 = clask::to_wstring("\xE0\x80\xAE");
+    _ok(w2.find(L'.') == std::wstring::npos, "3-byte overlong dot rejected");
+    auto w3 = clask::to_wstring("\xF0\x80\x80\xAE");
+    _ok(w3.find(L'.') == std::wstring::npos, "4-byte overlong dot rejected");
+    auto w4 = clask::to_wstring("\xC0\xAF");
+    _ok(w4.find(L'/') == std::wstring::npos, "overlong slash rejected");
+    auto w5 = clask::to_wstring("\xC0\x80");
+    _ok(w5.find(L'\0') == std::wstring::npos, "overlong nul rejected");
+  }
+
+  for (const auto& uri : {
+      "/static/%c0%ae%c0%ae/secret.txt",
+      "/static/%e0%80%ae%e0%80%ae/secret.txt",
+      "/static/file%00.txt",
+      "/static/a\\..\\secret.txt"}) {
+    auto res = clask::resolve_static_path(uri, "/static/", "./public");
+    _ok(res.forbidden, "resolve_static_path rejects %s", uri);
+  }
+
+  const std::string base = "./test_sec_static";
+  const std::string outside = "./test_sec_outside.txt";
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directory(base);
+  {
+    std::ofstream ofs(outside, std::ios::binary);
+    ofs << "secret";
+  }
+  {
+    std::ofstream ofs(base + "/data.bin", std::ios::binary);
+    ofs << "abc";
+  }
+  auto s = clask::server();
+  s.static_dir("/", base, true);
+
+  {
+    auto out = run_static_handler(s, "/%c0%ae%c0%ae/test_sec_outside.txt");
+    _ok(out.find("HTTP/1.1 403") == 0, "overlong traversal returns 403");
+    _ok(out.find("secret") == std::string::npos, "outside file is not leaked");
+  }
+#ifndef _WIN32
+  {
+    std::filesystem::create_symlink("../test_sec_outside.txt", base + "/escape.txt");
+    auto out = run_static_handler(s, "/escape.txt");
+    _ok(out.find("HTTP/1.1 403") == 0, "symlink outside static_dir returns 403");
+    _ok(out.find("secret") == std::string::npos, "symlink target is not leaked");
+  }
+#endif
+  {
+    auto out = run_static_handler(s, "/nonexistent/");
+    _ok(out.find("HTTP/1.1 404") == 0, "listing nonexistent dir returns 404");
+    _ok(out.find("HTTP/1.1 500") == std::string::npos, "no mid-stream 500 appended");
+  }
+  {
+    auto out = run_static_handler(s, "/data.bin");
+    _ok(out.find("HTTP/1.1 200") == 0, "unknown extension served");
+    _ok(out.find("Content-Type: application/octet-stream\r\n") != std::string::npos,
+        "unknown extension defaults to application/octet-stream");
+    _ok(out.find("X-Content-Type-Options: nosniff\r\n") != std::string::npos,
+        "static files include nosniff");
+  }
+
+  std::filesystem::remove_all(base);
+  std::filesystem::remove(outside);
+}
+
+void test_clask_expire_idle_connections() {
+  int fds1[2], fds2[2];
+  if (!make_socket_pair(fds1) || !make_socket_pair(fds2)) {
+    _ok(false, "create socket pairs");
+    return;
+  }
+  clask::server_runtime_state runtime;
+  auto now = std::chrono::steady_clock::now();
+  runtime.idle_connections.emplace(
+      fds1[1], clask::connection_state{fds1[1], "old", now - std::chrono::milliseconds(2000)});
+  runtime.idle_connections.emplace(
+      fds2[1], clask::connection_state{fds2[1], "fresh", now - std::chrono::milliseconds(100)});
+  runtime.tracked_connections = 2;
+
+  clask::expire_idle_connections(runtime, 1000, now);
+  _ok(runtime.idle_connections.size() == 1, "expired idle connection is removed");
+  _ok(runtime.idle_connections.count(fds2[1]) == 1, "fresh idle connection remains");
+  _ok(runtime.tracked_connections.load() == 1, "tracked_connections decremented for expired socket");
+
+  char buf[8];
+  _ok(recv(fds1[0], buf, sizeof(buf), 0) == 0, "expired idle socket was closed");
+
+  closesocket(fds1[0]);
+  closesocket(fds2[0]);
+  closesocket(fds2[1]);
+}
+
+void test_clask_slowloris_request_timeout() {
+  int fds[2];
+  if (!make_socket_pair(fds)) {
+    _ok(false, "create socket pair");
+    return;
+  }
+  clask::set_socket_timeout(fds[1], SO_RCVTIMEO, 200);
+  std::atomic<bool> stop{false};
+  std::thread sender([&]() {
+    const std::string partial = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ";
+    for (char c : partial) {
+      if (stop.load()) break;
+      if (send(fds[0], &c, 1, MSG_NOSIGNAL) <= 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+  });
+  auto start = std::chrono::steady_clock::now();
+  auto res = clask::read_request_from_socket(fds[1], clask::default_max_body_size, 150);
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  stop.store(true);
+  closesocket(fds[1]);
+  sender.join();
+  closesocket(fds[0]);
+
+  _ok(!res.ok && res.error_code == 408, "slow header trickle times out with 408");
+  _ok(elapsed < std::chrono::milliseconds(1000), "request read completes within total deadline");
+}
+
+void test_clask_protocol_hardening() {
+  const char* bad_requests[] = {
+    "GET / HTTP/1.1\r\nHost: localhost\r\n continued\r\n\r\n",
+    "GET / HTTP/1.1\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    "GET Xadmin HTTP/1.1\r\nHost: localhost\r\n\r\n",
+  };
+  for (const char* wire : bad_requests) {
+    int fds[2];
+    if (!make_socket_pair(fds)) {
+      _ok(false, "create socket pair");
+      return;
+    }
+    socket_write(fds[0], wire, std::strlen(wire));
+    shutdown(fds[0], SHUT_WR);
+    auto res = clask::read_request_from_socket(fds[1]);
+    _ok(!res.ok && res.error_code == 400, "reject malformed HTTP/1.1 request");
+    closesocket(fds[0]);
+    closesocket(fds[1]);
+  }
+
+  // obs-fold inside multipart part headers must fail cleanly.
+  {
+    clask::request req("POST", "/", "/", {},
+        {{"Content-Type", "multipart/form-data; boundary=b"}},
+        "--b\r\nContent-Disposition: form-data;\r\n name=\"f\"\r\n\r\nval\r\n--b--\r\n");
+    std::vector<clask::part> parts;
+    _ok(!req.parse_multipart(parts), "reject obs-fold in multipart headers");
+  }
+
+  // Multipart headers must not be URL-decoded (prevents %3B injection and double decode).
+  {
+    clask::request req("POST", "/", "/", {},
+        {{"Content-Type", "multipart/form-data; boundary=b"}},
+        "--b\r\nContent-Disposition: form-data; name=\"a\"; filename*=utf-8''%252e%252e.txt\r\n\r\nhi\r\n--b--\r\n");
+    std::vector<clask::part> parts;
+    _ok(req.parse_multipart(parts) && parts.size() == 1, "parse multipart with encoded percent");
+    if (parts.size() == 1) {
+      _ok(parts[0].filename() == "%2e%2e.txt", "filename*= is decoded exactly once");
+    }
+  }
+
+  // Cookie path attribute must not leak across separate Cookie headers.
+  {
+    clask::request req("GET", "/other", "/other", {},
+        {
+          {"Cookie", "a=1; path=/admin"},
+          {"Cookie", "session=ok"},
+        }, "");
+    _ok(req.cookie_value("session") == "ok", "cookie path does not leak across Cookie headers");
+  }
+}
+
+void test_clask_response_header_crlf_and_sse() {
+  int fds[2];
+  if (!make_socket_pair(fds)) {
+    _ok(false, "create socket pair");
+    return;
+  }
+  clask::response_writer resp(fds[1], 200);
+  bool threw_val = false;
+  try {
+    resp.set_header("X-Test", "ok\r\nSet-Cookie: evil=1");
+  } catch (const std::invalid_argument&) {
+    threw_val = true;
+  }
+  _ok(threw_val, "response_writer rejects CRLF in header value");
+
+  bool threw_name = false;
+  try {
+    resp.add_header("X-Bad\r\n", "val");
+  } catch (const std::invalid_argument&) {
+    threw_name = true;
+  }
+  _ok(threw_name, "response_writer rejects CRLF in header name");
+  closesocket(fds[0]);
+  closesocket(fds[1]);
+
+  // f_response with CRLF header is rejected before writing headers; dispatch returns 500.
+  {
+    if (!make_socket_pair(fds)) return;
+    clask::func_t fn{};
+    fn.f_response = [](clask::request&) {
+      return clask::response{302, "", {{"Location", "/\r\nX-Injected: 1"}}};
+    };
+    clask::request req("GET", "/", "/", {}, {}, "");
+    bool keep_alive = true;
+    clask::dispatch_request(
+        [&](const std::string&, const std::string&, const auto& cb) { cb(fn, {}); return true; },
+        fds[1], "127.0.0.1", req, keep_alive);
+    closesocket(fds[1]);
+    std::string out;
+    char buf[1024];
+    ssize_t n;
+    while ((n = recv(fds[0], buf, sizeof(buf), 0)) > 0) out.append(buf, (size_t) n);
+    closesocket(fds[0]);
+    _ok(out.find("HTTP/1.1 500") == 0, "CRLF header in f_response fails with 500");
+    _ok(out.find("X-Injected") == std::string::npos, "injected header is not sent");
+  }
+
+  // SSE sanitizes event newlines and splits multiline data properly.
+  {
+    if (!make_socket_pair(fds)) return;
+    clask::response_writer w(fds[1], 200);
+    clask::server_sent_event_writer sse(w);
+    sse.write("ev\r\ndata: bad", "line1\nline2");
+    sse.end();
+    closesocket(fds[1]);
+    std::string out;
+    char buf[1024];
+    ssize_t n;
+    while ((n = recv(fds[0], buf, sizeof(buf), 0)) > 0) out.append(buf, (size_t) n);
+    closesocket(fds[0]);
+    _ok(out.find("event: evdata: bad\r\n") != std::string::npos, "SSE strips newlines from event");
+    _ok(out.find("data: line1\r\ndata: line2\r\n\r\n") != std::string::npos,
+        "SSE splits multiline data into data fields");
+  }
+
+  // Exception thrown after headers are sent must not append a second 500 response.
+  {
+    if (!make_socket_pair(fds)) return;
+    clask::func_t fn{};
+    fn.f_writer = [](clask::response_writer& w, clask::request&) {
+      w.write("partial");
+      throw std::runtime_error("boom");
+    };
+    clask::request req("GET", "/", "/", {}, {}, "");
+    bool keep_alive = true;
+    clask::dispatch_request(
+        [&](const std::string&, const std::string&, const auto& cb) { cb(fn, {}); return true; },
+        fds[1], "127.0.0.1", req, keep_alive);
+    closesocket(fds[1]);
+    std::string out;
+    char buf[1024];
+    ssize_t n;
+    while ((n = recv(fds[0], buf, sizeof(buf), 0)) > 0) out.append(buf, (size_t) n);
+    closesocket(fds[0]);
+    _ok(out.find("HTTP/1.1 200") == 0, "partial response keeps initial 200");
+    _ok(out.find("HTTP/1.1 500") == std::string::npos, "no second HTTP 500 appended after headers");
+  }
+}
+
+void test_clask_proxy_security() {
+  for (const auto& bad : {
+      "/api/..;/secret",
+      "/api/a\\..\\secret",
+      "/api/%5csecret",
+      "/api/file%00.txt",
+      "/api/%c0%ae%c0%ae/secret"}) {
+    auto t = clask::proxy_target_path(bad, "/api/", "/v1/");
+    _ok(!t, "proxy_target_path rejects %s", bad);
+  }
+
+  const char* bad_upstreams[] = {
+    "HTTP/1.1 200 OK\r\nX-A: 1\r\n continued\r\nContent-Length: 2\r\n\r\nok",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\n\r\n",
+  };
+  for (const char* resp_wire : bad_upstreams) {
+    test_upstream up;
+    if (!up.start(resp_wire)) {
+      _ok(false, "start upstream");
+      return;
+    }
+    auto s = clask::server();
+    s.reverse_proxy("/", "http://127.0.0.1:" + std::to_string(up.port));
+    auto out = run_proxy_handler(s, clask::request("GET", "/", "/", {}, {}, ""));
+    up.th.join();
+    _ok(out.find("HTTP/1.1 502 Bad Gateway\r\n") == 0, "reject unsafe upstream response with 502");
+  }
+}
+
 int main() {
   subtest("test_clask_connection_tokens", test_clask_connection_tokens);
   subtest("test_clask_empty_parameters", test_clask_empty_parameters);
@@ -2009,5 +2306,11 @@ int main() {
   subtest("test_clask_reverse_proxy_chunked_response", test_clask_reverse_proxy_chunked_response);
   subtest("test_clask_reverse_proxy_unknown_status", test_clask_reverse_proxy_unknown_status);
   subtest("test_clask_reverse_proxy_errors", test_clask_reverse_proxy_errors);
+  subtest("test_clask_overlong_utf8_and_path_traversal", test_clask_overlong_utf8_and_path_traversal);
+  subtest("test_clask_expire_idle_connections", test_clask_expire_idle_connections);
+  subtest("test_clask_slowloris_request_timeout", test_clask_slowloris_request_timeout);
+  subtest("test_clask_protocol_hardening", test_clask_protocol_hardening);
+  subtest("test_clask_response_header_crlf_and_sse", test_clask_response_header_crlf_and_sse);
+  subtest("test_clask_proxy_security", test_clask_proxy_security);
   return done_testing();
 }

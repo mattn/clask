@@ -98,6 +98,7 @@ struct socket_wait_result {
 struct connection_state {
   int fd;
   std::string remote;
+  std::chrono::steady_clock::time_point idle_since = std::chrono::steady_clock::now();
 };
 
 struct completed_connection {
@@ -199,6 +200,7 @@ struct server_runtime_state {
   std::condition_variable ready_queue_cv;
   std::deque<connection_state> ready_queue;
   size_t waiting_workers = 0;
+  bool stop = false;
   std::mutex completed_queue_mu;
   std::deque<completed_connection> completed_queue;
   std::unordered_map<int, connection_state> idle_connections;
@@ -238,6 +240,10 @@ enum class route_method {
 };
 
 inline void drain_completed_connections(server_runtime_state& runtime);
+inline void expire_idle_connections(
+    server_runtime_state& runtime,
+    int idle_timeout_ms,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 inline void accept_ready_connection(
     int server_fd,
     size_t accept_queue_limit,
@@ -274,13 +280,17 @@ inline socket_wait_result wait_socket_events(
   FD_ZERO(&readfds);
   FD_SET((SOCKET) server_fd, &readfds);
   SOCKET maxfd = (SOCKET) server_fd;
-  if (wakeup_fd >= 0) {
+  size_t fd_count = 1;
+  if (wakeup_fd >= 0 && fd_count < FD_SETSIZE) {
     FD_SET((SOCKET) wakeup_fd, &readfds);
     maxfd = std::max(maxfd, (SOCKET) wakeup_fd);
+    ++fd_count;
   }
   for (const auto& conn : idle_connections) {
+    if (fd_count >= FD_SETSIZE) break;
     auto fd = (SOCKET) conn.second.fd;
     FD_SET(fd, &readfds);
+    ++fd_count;
     if (fd > maxfd) {
       maxfd = fd;
     }
@@ -478,6 +488,77 @@ inline bool contains_parent_reference(const std::string& path) {
   return path.find("..") != std::string::npos;
 }
 
+inline bool contains_nul(const std::string& s) {
+  return s.find('\0') != std::string::npos;
+}
+
+inline bool is_valid_utf8(const std::string& input) {
+  size_t i = 0;
+  const size_t n = input.size();
+  while (i < n) {
+    unsigned char c = static_cast<unsigned char>(input[i]);
+    if (c < 0x80) {
+      i++;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if (i + 1 >= n) return false;
+      unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+      if ((c1 & 0xC0) != 0x80) return false;
+      i += 2;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      if (i + 2 >= n) return false;
+      unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(input[i + 2]);
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return false;
+      if (c == 0xE0 && c1 < 0xA0) return false;
+      if (c == 0xED && c1 >= 0xA0) return false;
+      i += 3;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      if (i + 3 >= n) return false;
+      unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(input[i + 2]);
+      unsigned char c3 = static_cast<unsigned char>(input[i + 3]);
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
+      if (c == 0xF0 && c1 < 0x90) return false;
+      if (c == 0xF4 && c1 >= 0x90) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool is_path_within_dir(
+    const std::filesystem::path& candidate,
+    const std::filesystem::path& base_dir) {
+  std::error_code ec;
+  auto base = std::filesystem::weakly_canonical(base_dir, ec);
+  if (ec) return false;
+  auto target = std::filesystem::weakly_canonical(candidate, ec);
+  if (ec) return false;
+
+  auto collect_parts = [](const std::filesystem::path& p) {
+    std::vector<std::filesystem::path> parts;
+    for (const auto& part : p) {
+      if (!part.empty() && part != ".") {
+        parts.push_back(part);
+      }
+    }
+    return parts;
+  };
+  auto base_parts = collect_parts(base);
+  auto target_parts = collect_parts(target);
+  if (target_parts.size() < base_parts.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < base_parts.size(); ++i) {
+    if (target_parts[i] != base_parts[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline path_segment parse_path_segment(const std::string& path, size_t offset) {
   auto pos = path.find('/', offset + 1);
   auto has_more = pos != std::string::npos;
@@ -574,27 +655,35 @@ inline void complete_connection(
 }
 
 template <typename HandleConnectionFn>
-inline void start_worker_pool(
+inline std::vector<std::thread> start_worker_pool(
     unsigned int worker_count,
     server_runtime_state& runtime,
     HandleConnectionFn&& handle_connection) {
+  std::vector<std::thread> workers;
+  workers.reserve(worker_count);
   for (unsigned int n = 0; n < worker_count; n++) {
-    std::thread([&]() {
+    workers.emplace_back([&runtime, &handle_connection]() {
       while (true) {
         connection_state conn;
         {
           std::unique_lock<std::mutex> lk(runtime.ready_queue_mu);
           ++runtime.waiting_workers;
-          runtime.ready_queue_cv.wait(lk, [&]() { return !runtime.ready_queue.empty(); });
+          runtime.ready_queue_cv.wait(lk, [&]() {
+            return runtime.stop || !runtime.ready_queue.empty();
+          });
           --runtime.waiting_workers;
+          if (runtime.stop && runtime.ready_queue.empty()) {
+            return;
+          }
           conn = std::move(runtime.ready_queue.front());
           runtime.ready_queue.pop_front();
         }
         auto keep_alive = handle_connection(conn.fd, conn.remote);
         complete_connection(runtime, std::move(conn), keep_alive);
       }
-    }).detach();
+    });
   }
+  return workers;
 }
 
 template <typename HandleConnectionFn>
@@ -606,13 +695,28 @@ inline void run_server_event_loop(
     HandleConnectionFn&& handle_connection,
     int socket_timeout_ms = keep_alive_timeout_ms) {
   runtime.wakeup.open();
-  start_worker_pool(
+  auto workers = start_worker_pool(
       worker_count,
       runtime,
       std::forward<HandleConnectionFn>(handle_connection));
+  struct worker_guard {
+    server_runtime_state& runtime;
+    std::vector<std::thread>& workers;
+    ~worker_guard() {
+      {
+        std::lock_guard<std::mutex> lk(runtime.ready_queue_mu);
+        runtime.stop = true;
+      }
+      runtime.ready_queue_cv.notify_all();
+      for (auto& w : workers) {
+        if (w.joinable()) w.join();
+      }
+    }
+  } guard{runtime, workers};
 
   while (true) {
     drain_completed_connections(runtime);
+    expire_idle_connections(runtime, socket_timeout_ms);
     auto wait_result = wait_socket_events(server_fd, runtime.idle_connections, 100, runtime.wakeup.fd());
     // Clear the notification before draining its queue so a concurrent
     // completion is either consumed now or leaves a notification for next time.
@@ -649,11 +753,40 @@ inline void drain_completed_connections(
   std::deque<completed_connection> drained;
   drained.swap(runtime.completed_queue);
   lk.unlock();
+  const auto now = std::chrono::steady_clock::now();
   for (auto& conn : drained) {
     if (conn.keep_alive) {
+#ifdef _WIN32
+      // select() on Windows cannot watch more than FD_SETSIZE descriptors.
+      if (runtime.idle_connections.size() + 2 >= FD_SETSIZE) {
+        closesocket(conn.conn.fd);
+        runtime.tracked_connections--;
+        continue;
+      }
+#endif
+      conn.conn.idle_since = now;
       runtime.idle_connections.emplace(conn.conn.fd, std::move(conn.conn));
     } else {
       runtime.tracked_connections--;
+    }
+  }
+}
+
+inline void expire_idle_connections(
+    server_runtime_state& runtime,
+    int idle_timeout_ms,
+    std::chrono::steady_clock::time_point now) {
+  if (idle_timeout_ms <= 0 || runtime.idle_connections.empty()) {
+    return;
+  }
+  const auto limit = std::chrono::milliseconds(idle_timeout_ms);
+  for (auto it = runtime.idle_connections.begin(); it != runtime.idle_connections.end(); ) {
+    if (now - it->second.idle_since >= limit) {
+      closesocket(it->first);
+      runtime.tracked_connections--;
+      it = runtime.idle_connections.erase(it);
+    } else {
+      ++it;
     }
   }
 }
@@ -666,6 +799,7 @@ inline void accept_ready_connection(
   if (runtime.tracked_connections.load() >= accept_queue_limit) {
     connection_state conn{};
     if (accept_connection(server_fd, conn)) {
+      set_socket_timeout(conn.fd, SO_SNDTIMEO, 500);
       send_service_unavailable_response(conn.fd);
       closesocket(conn.fd);
     }
@@ -759,13 +893,44 @@ public:
   static log_level& level();
 };
 
+inline bool safe_localtime(std::time_t t, std::tm& out) {
+#ifdef _WIN32
+  return localtime_s(&out, &t) == 0;
+#else
+  return localtime_r(&t, &out) != nullptr;
+#endif
+}
+
+inline bool safe_gmtime(std::time_t t, std::tm& out) {
+#ifdef _WIN32
+  return gmtime_s(&out, &t) == 0;
+#else
+  return gmtime_r(&t, &out) != nullptr;
+#endif
+}
+
+inline std::time_t safe_timegm(std::tm& tm) {
+#ifdef _WIN32
+  return _mkgmtime(&tm);
+#else
+  return timegm(&tm);
+#endif
+}
+
+inline std::mutex& log_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
 inline std::ostringstream& logger::get(log_level level) {
   lv = level;
   enabled = (lv >= logger::level());
   if (enabled) {
     auto t = std::time(nullptr);
-    auto tm = *std::localtime(&t);
-    os << std::put_time(&tm, "%Y/%m/%d %H:%M:%S ");
+    std::tm tm{};
+    if (safe_localtime(t, tm)) {
+      os << std::put_time(&tm, "%Y/%m/%d %H:%M:%S ");
+    }
     switch (level) {
       case log_level::ERR: os << "ERR: "; break;
       case log_level::WARN: os << "WARN: "; break;
@@ -780,6 +945,7 @@ inline std::ostringstream& logger::get(log_level level) {
 inline logger::~logger() {
   if (enabled) {
     os << "\n";
+    std::lock_guard<std::mutex> lk(log_mutex());
     std::cerr << os.str();
   }
 }
@@ -799,34 +965,57 @@ inline std::wstring to_wstring(const std::string& input) {
   std::wstring result;
   result.reserve(input.length());
   size_t i = 0;
-  while (i < input.length()) {
-    unsigned char c = input[i];
+  const size_t n = input.length();
+  while (i < n) {
+    unsigned char c = static_cast<unsigned char>(input[i]);
     if (c < 0x80) {
-      result.push_back(c);
+      result.push_back(static_cast<wchar_t>(c));
       i++;
-    } else if ((c & 0xE0) == 0xC0 && i + 1 < input.length()) {
-      wchar_t wc = ((c & 0x1F) << 6) | (input[i + 1] & 0x3F);
+    } else if (c >= 0xC2 && c <= 0xDF && i + 1 < n
+        && (static_cast<unsigned char>(input[i + 1]) & 0xC0) == 0x80) {
+      wchar_t wc = static_cast<wchar_t>(
+          ((c & 0x1F) << 6) | (static_cast<unsigned char>(input[i + 1]) & 0x3F));
       result.push_back(wc);
       i += 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < input.length()) {
-      wchar_t wc = ((c & 0x0F) << 12) | ((input[i + 1] & 0x3F) << 6) | (input[i + 2] & 0x3F);
-      result.push_back(wc);
-      i += 3;
-    } else if ((c & 0xF8) == 0xF0 && i + 3 < input.length()) {
-      char32_t cp = ((c & 0x07) << 18)
-          | ((input[i + 1] & 0x3F) << 12)
-          | ((input[i + 2] & 0x3F) << 6)
-          | (input[i + 3] & 0x3F);
-      if constexpr (sizeof(wchar_t) >= 4) {
-        result.push_back((wchar_t) cp);
+    } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n) {
+      unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(input[i + 2]);
+      if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80
+          && !(c == 0xE0 && c1 < 0xA0)
+          && !(c == 0xED && c1 >= 0xA0)) {
+        wchar_t wc = static_cast<wchar_t>(
+            ((c & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F));
+        result.push_back(wc);
+        i += 3;
       } else {
-        cp -= 0x10000;
-        result.push_back((wchar_t) (0xD800 + (cp >> 10)));
-        result.push_back((wchar_t) (0xDC00 + (cp & 0x3FF)));
+        result.push_back(static_cast<wchar_t>(0xFFFD));
+        i++;
       }
-      i += 4;
+    } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n) {
+      unsigned char c1 = static_cast<unsigned char>(input[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(input[i + 2]);
+      unsigned char c3 = static_cast<unsigned char>(input[i + 3]);
+      if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80
+          && !(c == 0xF0 && c1 < 0x90)
+          && !(c == 0xF4 && c1 >= 0x90)) {
+        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18)
+            | (static_cast<char32_t>(c1 & 0x3F) << 12)
+            | (static_cast<char32_t>(c2 & 0x3F) << 6)
+            | static_cast<char32_t>(c3 & 0x3F);
+        if constexpr (sizeof(wchar_t) >= 4) {
+          result.push_back(static_cast<wchar_t>(cp));
+        } else {
+          cp -= 0x10000;
+          result.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+          result.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+        }
+        i += 4;
+      } else {
+        result.push_back(static_cast<wchar_t>(0xFFFD));
+        i++;
+      }
     } else {
-      result.push_back(c);
+      result.push_back(static_cast<wchar_t>(0xFFFD));
       i++;
     }
   }
@@ -1001,7 +1190,7 @@ inline static_path_resolution resolve_static_path(
     const std::string& request_uri,
     const std::string& mount_path,
     const std::string& directory) {
-  if (contains_parent_reference(request_uri)) {
+  if (contains_nul(request_uri) || contains_parent_reference(request_uri)) {
     return static_path_resolution{
       .matched = true,
       .forbidden = true,
@@ -1019,7 +1208,10 @@ inline static_path_resolution resolve_static_path(
   }
 
   auto relative_path = url_decode(request_uri.substr(mount_path.size()));
-  if (contains_parent_reference(relative_path)) {
+  if (contains_nul(relative_path)
+      || !is_valid_utf8(relative_path)
+      || relative_path.find('\\') != std::string::npos
+      || contains_parent_reference(relative_path)) {
     return static_path_resolution{
       .matched = true,
       .forbidden = true,
@@ -1129,6 +1321,21 @@ static std::unordered_map<std::string, std::string> content_types = {
 };
 
 
+inline bool is_valid_header_name(const std::string& name) {
+  if (name.empty()) return false;
+  for (unsigned char c : name) {
+    if (c <= 0x20 || c >= 0x7f || c == ':') return false;
+  }
+  return true;
+}
+
+inline bool is_valid_header_value(const std::string& val) {
+  for (unsigned char c : val) {
+    if (c == '\r' || c == '\n' || c == '\0') return false;
+  }
+  return true;
+}
+
 class response_writer {
 private:
   std::vector<header> headers;
@@ -1148,6 +1355,7 @@ public:
   virtual void write_headers();
   virtual void end();
   bool good() const { return !failed; }
+  bool headers_sent() const { return header_out; }
 };
 
 class server_sent_event_writer {
@@ -1157,8 +1365,28 @@ public:
   server_sent_event_writer(response_writer& w) : w(w) {
   };
   void write(const std::string& event, const std::string& data) {
-    w.write("event: " + event + "\r\n");
-    w.write("data: " + data + "\r\n");
+    if (!event.empty()) {
+      std::string safe_event;
+      safe_event.reserve(event.size());
+      for (char c : event) {
+        if (c != '\r' && c != '\n' && c != '\0') safe_event.push_back(c);
+      }
+      w.write("event: " + safe_event + "\r\n");
+    }
+    size_t start = 0;
+    while (start <= data.size()) {
+      auto nl = data.find_first_of("\r\n", start);
+      if (nl == std::string::npos) {
+        w.write("data: " + data.substr(start) + "\r\n");
+        break;
+      }
+      w.write("data: " + data.substr(start, nl - start) + "\r\n");
+      if (data[nl] == '\r' && nl + 1 < data.size() && data[nl + 1] == '\n') {
+        start = nl + 2;
+      } else {
+        start = nl + 1;
+      }
+    }
     w.write("\r\n");
   }
   void end() {
@@ -1238,6 +1466,9 @@ inline void response_writer::clear_header() {
 }
 
 inline void response_writer::set_header(std::string key, const std::string& val) {
+  if (!is_valid_header_name(key) || !is_valid_header_value(val)) {
+    throw std::invalid_argument("invalid response header");
+  }
   auto h = camelize(key);
   for (auto& hh : headers) {
     if (hh.first == h) {
@@ -1249,6 +1480,9 @@ inline void response_writer::set_header(std::string key, const std::string& val)
 }
 
 inline void response_writer::add_header(std::string key, const std::string& val) {
+  if (!is_valid_header_name(key) || !is_valid_header_value(val)) {
+    throw std::invalid_argument("invalid response header");
+  }
   headers.emplace_back(camelize(key), val);
 }
 
@@ -1360,6 +1594,9 @@ inline bool request::parse_multipart(std::vector<part>& parts) {
   const auto delimiter = "--" + boundary;
 
   size_t pos = body.find(delimiter);
+  if (pos == std::string::npos) {
+    return false;
+  }
   while (pos != std::string::npos) {
     auto part_start = pos + delimiter.size();
     if (body.compare(part_start, 2, "--") == 0) {
@@ -1397,11 +1634,12 @@ inline bool request::parse_multipart(std::vector<part>& parts) {
     std::vector<header> req_headers;
 
     for (size_t n = 0; n < num_headers; n++) {
+      if (hdrs[n].name == nullptr || hdrs[n].name_len == 0) {
+        return false;
+      }
       auto key = std::string(hdrs[n].name, hdrs[n].name_len);
       auto val = std::string(hdrs[n].value, hdrs[n].value_len);
-      key = url_decode(key);
       camelize(key);
-      val = url_decode(val);
       req_headers.emplace_back(std::move(key), std::move(val));
     }
 
@@ -1425,9 +1663,9 @@ inline std::string request::header_value(const std::string& name) {
 }
 
 inline std::string request::cookie_value(const std::string& name) {
-  std::string value, path;
   for (auto&& header : headers) {
     if (header.first == "Cookie") {
+      std::string value, path;
       auto elems = split_string(header.second, ';');
       auto found = false;
       for (auto&& elem : elems) {
@@ -1514,20 +1752,49 @@ inline std::optional<size_t> parse_content_length(const std::string& value) {
   }
 }
 
+inline bool socket_recv_timed_out() {
+#ifdef _WIN32
+  return WSAGetLastError() == WSAETIMEDOUT;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
 inline request_read_result read_request_from_socket(
-    int s, size_t max_body_size = default_max_body_size) {
+    int s,
+    size_t max_body_size = default_max_body_size,
+    int timeout_ms = keep_alive_timeout_ms) {
   char buf[16384];
   const char *method, *path;
   int pret, minor_version;
   struct phr_header headers[100];
   size_t buflen = 0, prevbuflen = 0, method_len, path_len, num_headers;
   ssize_t rret;
+  const auto deadline = timeout_ms > 0
+      ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+      : std::chrono::steady_clock::time_point{};
+  bool timeout_tightened = false;
+  auto apply_remaining_timeout = [&]() -> bool {
+    if (timeout_ms <= 0) return true;
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) return false;
+    set_socket_timeout(s, SO_RCVTIMEO, static_cast<int>(remaining));
+    timeout_tightened = true;
+    return true;
+  };
 
   while (true) {
+    if (buflen > 0 && !apply_remaining_timeout()) {
+      return make_request_read_error(408, "Request Timeout", "Request Timeout");
+    }
     // Peek so bytes belonging to a following request stay in the socket.
     // The event loop can then observe them without per-connection buffering.
     while ((rret = recv(s, buf + buflen, (int) (sizeof(buf) - buflen), MSG_PEEK)) == -1 && errno == EINTR);
     if (rret <= 0) {
+      if (rret < 0 && buflen > 0 && socket_recv_timed_out()) {
+        return make_request_read_error(408, "Request Timeout", "Request Timeout");
+      }
       return make_request_read_error(0, "", "");
     }
 
@@ -1560,6 +1827,9 @@ inline request_read_result read_request_from_socket(
 
   const std::string req_method(method, method_len);
   std::string req_path(path, path_len);
+  if (req_path.empty() || req_path[0] != '/' || contains_nul(req_path)) {
+    return make_request_read_error(400, "Bad Request", "Invalid Request");
+  }
   std::string req_body(buf + pret, buflen - pret);
   const std::string req_raw_path = req_path;
   std::unordered_map<std::string, std::string> req_uri_params;
@@ -1575,12 +1845,19 @@ inline request_read_result read_request_from_socket(
   bool connection_close = false;
   bool has_content_length = false;
   bool has_transfer_encoding = false;
+  size_t host_count = 0;
   size_t content_length = 0;
   for (size_t n = 0; n < num_headers; n++) {
+    // Reject obsolete line folding (obs-fold, RFC 9112 Section 5.2).
+    if (headers[n].name == nullptr || headers[n].name_len == 0) {
+      return make_request_read_error(400, "Bad Request", "Invalid Header");
+    }
     auto key = std::string(headers[n].name, headers[n].name_len);
     auto val = std::string(headers[n].value, headers[n].value_len);
     camelize(key);
-    if (key == "Content-Length") {
+    if (key == "Host") {
+      ++host_count;
+    } else if (key == "Content-Length") {
       auto parsed_content_length = parse_content_length(val);
       if (!parsed_content_length.has_value()
           || (has_content_length && *parsed_content_length != content_length)) {
@@ -1603,6 +1880,10 @@ inline request_read_result read_request_from_socket(
     req_headers.emplace_back(std::move(key), std::move(val));
   }
 
+  if (minor_version == 1 && host_count != 1) {
+    return make_request_read_error(400, "Bad Request", "Invalid Host");
+  }
+
   if (has_transfer_encoding) {
     if (has_content_length) {
       return make_request_read_error(400, "Bad Request", "Ambiguous Request Framing");
@@ -1622,18 +1903,32 @@ inline request_read_result read_request_from_socket(
   if (has_content_length && buflen - pret < content_length) {
     auto rest = content_length - (buflen - pret);
     buflen = 0;
+    size_t body_reads = 0;
     while (rest > 0) {
+      if ((body_reads > 0 || timeout_tightened) && !apply_remaining_timeout()) {
+        return make_request_read_error(408, "Request Timeout", "Request Timeout");
+      }
+      if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
+        return make_request_read_error(408, "Request Timeout", "Request Timeout");
+      }
       auto chunk_size = std::min(rest, sizeof(buf));
       while ((rret = recv(s, buf + buflen, (int) chunk_size, MSG_NOSIGNAL)) == -1 && errno == EINTR);
       if (rret <= 0) {
+        if (rret < 0 && socket_recv_timed_out()) {
+          return make_request_read_error(408, "Request Timeout", "Request Timeout");
+        }
         return make_request_read_error(0, "", "");
       }
       req_body.append(buf, rret);
       rest -= (size_t) rret;
+      ++body_reads;
     }
   }
   if (has_content_length && req_body.size() > content_length) {
     req_body.resize(content_length);
+  }
+  if (timeout_tightened && keep_alive && timeout_ms > 0) {
+    set_socket_timeout(s, SO_RCVTIMEO, timeout_ms);
   }
 
   return make_request_read_success(
@@ -1656,10 +1951,10 @@ typedef struct _func_t {
   functor_string f_string;
   functor_response f_response;
   bool prefix_match;
-  int handle(int, request&, bool&) const;
+  int handle(int, request&, bool&, bool* = nullptr) const;
 } func_t;
 
-inline int func_t::handle(int s, request& req, bool& keep_alive) const {
+inline int func_t::handle(int s, request& req, bool& keep_alive, bool* headers_sent) const {
   int code = 200;
   const auto head_only = req.method == "HEAD";
   if (f_string != nullptr) {
@@ -1674,17 +1969,27 @@ inline int func_t::handle(int s, request& req, bool& keep_alive) const {
     if (!head_only) {
       hdr += res;
     }
+    if (headers_sent != nullptr) *headers_sent = true;
     if (!send_all(s, hdr.data(), hdr.size())) keep_alive = false;
   } else if (f_writer != nullptr) {
     response_writer writer(s, 200);
     writer.head_only = head_only;
     writer.set_header("Connection", "Close");
-    f_writer(writer, req);
     keep_alive = false;
+    try {
+      f_writer(writer, req);
+    } catch (...) {
+      if (headers_sent != nullptr) *headers_sent = writer.headers_sent();
+      throw;
+    }
+    if (headers_sent != nullptr) *headers_sent = writer.headers_sent();
     code = writer.code;
   } else if (f_response != nullptr) {
     auto res = f_response(req);
     for (auto& h : res.headers) {
+      if (!is_valid_header_name(h.first) || !is_valid_header_value(h.second)) {
+        throw std::invalid_argument("invalid response header");
+      }
       if (camelize(h.first) != "Connection") continue;
       auto value = h.second;
       for (auto& c : value) c = (char) std::tolower(static_cast<unsigned char>(c));
@@ -1723,6 +2028,7 @@ inline int func_t::handle(int s, request& req, bool& keep_alive) const {
     if (!head_only) {
       hdr += res.content;
     }
+    if (headers_sent != nullptr) *headers_sent = true;
     if (!send_all(s, hdr.data(), hdr.size())) keep_alive = false;
     code = res.code;
   }
@@ -1740,8 +2046,9 @@ inline bool dispatch_request(
     req.args = args;
     req.remote_addr = remote;
     int code = 500;
+    bool headers_sent = false;
     try {
-      code = fn.handle(s, req, keep_alive);
+      code = fn.handle(s, req, keep_alive, &headers_sent);
 #ifndef CLASK_DISABLE_LOGS
       CLASK_LOG(clask::log_level::INFO) << remote << " " << code << " " << req.method << " " << req.uri;
 #endif
@@ -1750,7 +2057,17 @@ inline bool dispatch_request(
       CLASK_LOG(clask::log_level::WARN) << remote << " " << code << " " << req.method << " " << req.uri;
 #endif
       keep_alive = false;
-      send_status_text_response(s, 500, keep_alive, req.method == "HEAD");
+      if (!headers_sent) {
+        send_status_text_response(s, 500, keep_alive, req.method == "HEAD");
+      }
+    } catch (...) {
+#ifndef CLASK_DISABLE_LOGS
+      CLASK_LOG(clask::log_level::WARN) << remote << " " << code << " " << req.method << " " << req.uri;
+#endif
+      keep_alive = false;
+      if (!headers_sent) {
+        send_status_text_response(s, 500, keep_alive, req.method == "HEAD");
+      }
     }
   })) {
 #ifndef CLASK_DISABLE_LOGS
@@ -1777,7 +2094,7 @@ inline bool handle_connection_request(
     return false;
   }
 
-  auto read_result = read_request_from_socket(s, max_body_size);
+  auto read_result = read_request_from_socket(s, max_body_size, socket_timeout_ms);
   if (!read_result.ok) {
 #ifndef CLASK_DISABLE_LOGS
     if (read_result.error_code == 400) {
@@ -2061,9 +2378,10 @@ inline void sort_handlers(node& n) {
   }
 }
 
-inline void prepare_handler_trees(node& get_routes, node& post_routes) {
+inline void prepare_handler_trees(node& get_routes, node& post_routes, node& query_routes) {
   sort_handlers(get_routes);
   sort_handlers(post_routes);
+  sort_handlers(query_routes);
 }
 
 template <typename Functor>
@@ -2105,9 +2423,16 @@ inline void serve_dir(
     const std::string& path,
     const std::vector<header>& extra_headers = {}) {
   auto wpath = to_wstring(path);
+  std::error_code ec;
+  std::filesystem::directory_iterator dir_it(std::filesystem::path(wpath), ec);
+  if (ec) {
+    write_status_text_response(resp, 404, extra_headers);
+    return;
+  }
 
   resp.code = 200;
   resp.set_header("content-type", "text/html; charset=utf-8");
+  resp.set_header("x-content-type-options", "nosniff");
   for (const auto& h : extra_headers) {
     resp.set_header(h.first, h.second);
   }
@@ -2119,9 +2444,11 @@ inline void serve_dir(
   os.str("");
   os.clear(std::stringstream::goodbit);
 
-  for (const auto& e : std::filesystem::directory_iterator(wpath)) {
+  for (const auto& e : dir_it) {
+    if (!resp.good()) break;
     auto fn = e.path().filename().string();
-    if (e.is_directory()) fn += "/";
+    std::error_code entry_ec;
+    if (e.is_directory(entry_ec)) fn += "/";
     os << "<a href=\"" << url_encode(fn, false) << "\">" << html_encode(fn) << "</a><br>\n";
     resp.write(os.str());
     os.str("");
@@ -2136,7 +2463,7 @@ inline void serve_file(
     const std::string& path,
     const std::vector<header>& extra_headers = {}) {
   auto wpath = to_wstring(path);
-  std::filesystem::path fspath(wpath.c_str());
+  std::filesystem::path fspath(wpath);
 
   std::ifstream is(fspath, std::ios::in | std::ios::binary);
   if (is.fail()) {
@@ -2144,45 +2471,67 @@ inline void serve_file(
     return;
   }
 
+  std::error_code ec;
+  std::uintmax_t size = std::filesystem::file_size(fspath, ec);
+  if (ec) {
+    write_status_text_response(resp, 404, extra_headers);
+    return;
+  }
+  std::filesystem::file_time_type file_time = std::filesystem::last_write_time(fspath, ec);
+  if (ec) {
+    write_status_text_response(resp, 404, extra_headers);
+    return;
+  }
+
   auto it = content_types.find(fspath.extension().string());
   if (it != content_types.end()) {
     resp.set_header("content-type", it->second);
+  } else {
+    resp.set_header("content-type", "application/octet-stream");
   }
+  resp.set_header("x-content-type-options", "nosniff");
   for (const auto& h : extra_headers) {
     resp.set_header(h.first, h.second);
   }
 
-  std::uintmax_t size = std::filesystem::file_size(fspath);
   resp.set_header("content-length", std::to_string(size));
 
-  std::filesystem::file_time_type file_time = std::filesystem::last_write_time(fspath);
   std::time_t tt = to_time_t(file_time);
-  std::tm *gmt = std::gmtime(&tt);
-  for (auto& h : req.headers) {
-    if (h.first == "If-Modified-Since") {
-      std::tm file_gmt{};
-      std::istringstream ss(h.second);
-      ss >> std::get_time(&file_gmt, "%a, %d %b %Y %H:%M:%S");
-      if (!ss.fail() && std::mktime(gmt) <= std::mktime(&file_gmt)) {
-        resp.clear_header();
-        for (const auto& h : extra_headers) {
-          resp.set_header(h.first, h.second);
+  std::tm gmt{};
+  if (safe_gmtime(tt, gmt)) {
+    std::tm gmt_copy = gmt;
+    auto file_epoch = safe_timegm(gmt_copy);
+    for (auto& h : req.headers) {
+      if (h.first == "If-Modified-Since") {
+        std::tm file_gmt{};
+        std::istringstream ss(h.second);
+        ss >> std::get_time(&file_gmt, "%a, %d %b %Y %H:%M:%S");
+        if (!ss.fail() && file_epoch <= safe_timegm(file_gmt)) {
+          resp.clear_header();
+          for (const auto& eh : extra_headers) {
+            resp.set_header(eh.first, eh.second);
+          }
+          resp.code = 304;
+          resp.write_headers();
+          return;
         }
-        resp.code = 304;
-        resp.write_headers();
-        return;
+        break;
       }
-      break;
     }
+
+    std::stringstream date;
+    date << std::put_time(&gmt, "%a, %d %b %Y %H:%M:%S GMT");
+    resp.set_header("last-modified", date.str());
   }
 
-  std::stringstream date;
-  date << std::put_time(gmt, "%a, %d %b %Y %H:%M:%S GMT");
-  resp.set_header("last-modified", date.str());
-
   char buf[BUFSIZ];
-  while (!is.eof()) {
-    resp.write(buf, (size_t) is.read(buf, sizeof(buf)).gcount());
+  while (resp.good()) {
+    is.read(buf, sizeof(buf));
+    auto n = is.gcount();
+    if (n > 0) {
+      resp.write(buf, static_cast<size_t>(n));
+    }
+    if (!is) break;
   }
 }
 
@@ -2191,10 +2540,11 @@ inline void serve_not_found(
     const std::string& dir,
     const std::vector<header>& extra_headers = {}) {
   auto page = dir + "/404.html";
-  auto wpath = to_wstring(page);
-  std::filesystem::path fspath(wpath.c_str());
+  std::filesystem::path base_path(to_wstring(dir));
+  std::filesystem::path fspath(to_wstring(page));
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(fspath, ec)) {
+  if (!is_path_within_dir(fspath, base_path)
+      || !std::filesystem::is_regular_file(fspath, ec)) {
     write_status_text_response(resp, 404, extra_headers);
     return;
   }
@@ -2205,6 +2555,7 @@ inline void serve_not_found(
   }
   resp.code = 404;
   resp.set_header("content-type", "text/html; charset=utf-8");
+  resp.set_header("x-content-type-options", "nosniff");
   for (const auto& h : extra_headers) {
     resp.set_header(h.first, h.second);
   }
@@ -2213,8 +2564,13 @@ inline void serve_not_found(
     resp.set_header("content-length", std::to_string(size));
   }
   char buf[BUFSIZ];
-  while (!is.eof()) {
-    resp.write(buf, (size_t) is.read(buf, sizeof(buf)).gcount());
+  while (resp.good()) {
+    is.read(buf, sizeof(buf));
+    auto n = is.gcount();
+    if (n > 0) {
+      resp.write(buf, static_cast<size_t>(n));
+    }
+    if (!is) break;
   }
 }
 
@@ -2237,17 +2593,32 @@ inline void server_t::static_dir(
       }
 
       auto req_path = std::move(resolved.path);
+      std::error_code ec;
+      std::filesystem::path base_path(to_wstring(dir));
+      std::filesystem::path fs_path(to_wstring(req_path));
+      if (!is_path_within_dir(fs_path, base_path)) {
+        write_status_text_response(resp, 403, extra_headers);
+        return;
+      }
+
       if (!req_path.empty() && req_path[req_path.size() - 1] == '/') {
         if (listing) {
+          if (!std::filesystem::is_directory(fs_path, ec)) {
+            serve_not_found(resp, dir, extra_headers);
+            return;
+          }
           serve_dir(resp, req, req_path, extra_headers);
           return;
         }
         req_path += "index.html";
+        fs_path = std::filesystem::path(to_wstring(req_path));
+        if (!is_path_within_dir(fs_path, base_path)) {
+          write_status_text_response(resp, 403, extra_headers);
+          return;
+        }
       }
 
-      std::error_code ec;
-      auto wpath = to_wstring(req_path);
-      if (!std::filesystem::is_regular_file(std::filesystem::path(wpath.c_str()), ec)) {
+      if (!std::filesystem::is_regular_file(fs_path, ec)) {
         serve_not_found(resp, dir, extra_headers);
         return;
       }
@@ -2327,8 +2698,17 @@ inline std::optional<std::string> proxy_target_path(
   } else {
     return std::nullopt;
   }
-  for (const auto& segment : split_string(url_decode(rest), '/')) {
-    if (segment == "..") {
+  auto decoded_rest = url_decode(rest);
+  if (contains_nul(rest)
+      || contains_nul(decoded_rest)
+      || !is_valid_utf8(decoded_rest)
+      || decoded_rest.find('\\') != std::string::npos) {
+    return std::nullopt;
+  }
+  for (const auto& segment : split_string(decoded_rest, '/')) {
+    auto param_pos = segment.find(';');
+    auto base_seg = param_pos == std::string::npos ? segment : segment.substr(0, param_pos);
+    if (segment == ".." || base_seg == "..") {
       return std::nullopt;
     }
   }
@@ -2449,11 +2829,7 @@ inline int connect_proxy_upstream(const proxy_upstream& upstream, int timeout_ms
 }
 
 inline bool proxy_recv_timed_out() {
-#ifdef _WIN32
-  return WSAGetLastError() == WSAETIMEDOUT;
-#else
-  return errno == EAGAIN || errno == EWOULDBLOCK;
-#endif
+  return socket_recv_timed_out();
 }
 
 inline void proxy_request(
@@ -2486,9 +2862,24 @@ inline void proxy_request(
   const char* msg;
   struct phr_header headers[100];
   auto need_read = true;
+  int interim_count = 0;
+  constexpr int max_interim_responses = 8;
+  const auto header_deadline = timeout_ms > 0
+      ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+      : std::chrono::steady_clock::time_point{};
   while (true) {
     prevbuflen = need_read ? buflen : 0;
     if (need_read) {
+      if (timeout_ms > 0) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            header_deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+          closesocket(s);
+          write_status_text_response(resp, 504);
+          return;
+        }
+        set_socket_timeout(s, SO_RCVTIMEO, static_cast<int>(remaining));
+      }
       ssize_t rret;
       while ((rret = recv(s, buf + buflen, (int) (sizeof(buf) - buflen), 0)) == -1 && errno == EINTR);
       if (rret <= 0) {
@@ -2505,6 +2896,11 @@ inline void proxy_request(
         buf, buflen, &minor_version, &status, &msg, &msg_len,
         headers, &num_headers, prevbuflen);
     if (pret > 0 && status >= 100 && status < 200) {
+      if (status == 101 || ++interim_count > max_interim_responses) {
+        closesocket(s);
+        write_status_text_response(resp, 502);
+        return;
+      }
       // Skip interim responses such as 100 Continue.
       std::memmove(buf, buf + pret, buflen - (size_t) pret);
       buflen -= (size_t) pret;
@@ -2519,11 +2915,35 @@ inline void proxy_request(
       return;
     }
   }
+  if (timeout_ms > 0) {
+    set_socket_timeout(s, SO_RCVTIMEO, timeout_ms);
+  }
   std::vector<header> upstream_headers;
+  bool has_content_length = false;
+  bool has_transfer_encoding = false;
   for (size_t n = 0; n < num_headers; n++) {
-    upstream_headers.emplace_back(
-        std::string(headers[n].name, headers[n].name_len),
-        std::string(headers[n].value, headers[n].value_len));
+    if (headers[n].name == nullptr || headers[n].name_len == 0) {
+      closesocket(s);
+      write_status_text_response(resp, 502);
+      return;
+    }
+    auto key = std::string(headers[n].name, headers[n].name_len);
+    auto val = std::string(headers[n].value, headers[n].value_len);
+    if (!is_valid_header_name(key) || !is_valid_header_value(val)) {
+      closesocket(s);
+      write_status_text_response(resp, 502);
+      return;
+    }
+    auto camel = key;
+    camelize(camel);
+    if (camel == "Content-Length") has_content_length = true;
+    if (camel == "Transfer-Encoding") has_transfer_encoding = true;
+    upstream_headers.emplace_back(std::move(key), std::move(val));
+  }
+  if (has_content_length && has_transfer_encoding) {
+    closesocket(s);
+    write_status_text_response(resp, 502);
+    return;
   }
   auto tokens = proxy_connection_tokens(upstream_headers);
   resp.clear_header();
@@ -2581,7 +3001,7 @@ inline server_t&& server_t::max_body_size(size_t v) && {
 
 inline void server_t::_run(const std::string& host, int port = 8080) {
   initialize_network_runtime();
-  prepare_handler_trees(get_routes_, post_routes_);
+  prepare_handler_trees(get_routes_, post_routes_, query_routes_);
 
   auto server_fd = create_listening_socket(host, port);
   auto config = resolve_server_runtime_config(

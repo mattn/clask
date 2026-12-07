@@ -21,10 +21,19 @@ static std::string hash_string(const std::string& s) {
   return digestpp::sha512(256).absorb(s).hexdigest();
 }
 
+static bool constant_time_equal(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
 static std::unique_ptr<user> authenticate(const std::string& username, const std::string& password) {
   auto hashed = hash_string(password);
   for (auto& u : users) {
-    if (u.username == username && u.password_hash == hashed) {
+    if (u.username == username && constant_time_equal(u.password_hash, hashed)) {
       std::unique_ptr<user> p(new user);
       *p.get() = u;
       return p;
@@ -34,12 +43,27 @@ static std::unique_ptr<user> authenticate(const std::string& username, const std
 }
 
 static std::string random_string() {
-  std::string str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+  unsigned char bytes[32];
   std::random_device rd;
-  std::mt19937 generator(rd());
-  std::shuffle(str.begin(), str.end(), generator);
-  return str.substr(0, 32);
+  for (size_t i = 0; i < sizeof(bytes); i += sizeof(unsigned int)) {
+    unsigned int val = rd();
+    size_t chunk = std::min(sizeof(val), sizeof(bytes) - i);
+    std::memcpy(bytes + i, &val, chunk);
+  }
+  static const char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(sizeof(bytes) * 2);
+  for (unsigned char b : bytes) {
+    out.push_back(hex[b >> 4]);
+    out.push_back(hex[b & 0x0f]);
+  }
+  return out;
 }
+
+struct session_entry {
+  user u;
+  std::chrono::steady_clock::time_point expires_at;
+};
 
 int main() {
   inja::Environment env;
@@ -48,7 +72,22 @@ int main() {
     return clask::html_encode(args.at(0)->get<std::string>());
   });
   std::mutex mu;
-  std::unordered_map<std::string, user> sessions;
+  std::unordered_map<std::string, session_entry> sessions;
+  constexpr size_t max_sessions = 4096;
+  constexpr auto session_ttl = std::chrono::hours(1);
+
+  auto prune_sessions = [&](std::chrono::steady_clock::time_point now) {
+    for (auto it = sessions.begin(); it != sessions.end(); ) {
+      if (it->second.expires_at <= now) {
+        it = sessions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (sessions.size() >= max_sessions) {
+      sessions.erase(sessions.begin());
+    }
+  };
 
   auto s = clask::server();
   s.POST("/login", [&](clask::request& req) -> clask::response {
@@ -58,15 +97,18 @@ int main() {
     auto u = authenticate(username, password);
     if (nullptr != u.get()) {
       auto r = random_string();
-      mu.lock();
-      sessions[r] = *u;
-      mu.unlock();
+      auto now = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        prune_sessions(now);
+        sessions[r] = session_entry{ *u, now + session_ttl };
+      }
       return clask::response {
         .code = 302,
         .content = "",
         .headers = {
           {"Location", "/"},
-          {"Set-Cookie", "session-id=" + r + "; path=/;" },
+          {"Set-Cookie", "session-id=" + r + "; Path=/; HttpOnly; SameSite=Lax" },
         },
       };
     }
@@ -80,33 +122,43 @@ int main() {
   });
   s.POST("/logout", [&](clask::request& req) -> clask::response {
     auto session_id = req.cookie_value("session-id");
-    mu.lock();
-    if (!session_id.empty() && sessions.count(session_id) > 0) {
-      sessions.erase(session_id);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (!session_id.empty()) {
+        sessions.erase(session_id);
+      }
     }
-    mu.unlock();
     return clask::response {
       .code = 302,
       .content = "",
       .headers = {
         {"Location", "/"},
+        {"Set-Cookie", "session-id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" },
       }
     };
   });
   s.GET("/", [&](clask::request& req) -> clask::response {
     auto session_id = req.cookie_value("session-id");
     nlohmann::json ctx;
+    bool logged_in = false;
     if (!session_id.empty()) {
-      mu.lock();
-      if (sessions.count(session_id) > 0) {
-        user u = sessions[session_id];
-        ctx["user"]["id"] = u.id;
-        ctx["user"]["username"] = u.username;
-        ctx["user"]["realname"] = u.realname;
-      } else if (req.uri_params["err"] == "auth") {
-        ctx["err"] = "auth";
+      auto now = std::chrono::steady_clock::now();
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = sessions.find(session_id);
+      if (it != sessions.end()) {
+        if (it->second.expires_at > now) {
+          const user& u = it->second.u;
+          ctx["user"]["id"] = u.id;
+          ctx["user"]["username"] = u.username;
+          ctx["user"]["realname"] = u.realname;
+          logged_in = true;
+        } else {
+          sessions.erase(it);
+        }
       }
-      mu.unlock();
+    }
+    if (!logged_in && req.uri_params["err"] == "auth") {
+      ctx["err"] = "auth";
     }
     return clask::response {
       .code = 200,
