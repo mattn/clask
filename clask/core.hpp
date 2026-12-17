@@ -528,35 +528,38 @@ inline bool is_valid_utf8(const std::string& input) {
   return true;
 }
 
+// Checks candidate against a base directory that has already been passed
+// through weakly_canonical, so callers serving many requests from the same
+// directory pay for resolving the base only once.
+inline bool is_path_within_canonical_dir(
+    const std::filesystem::path& candidate,
+    const std::filesystem::path& canonical_base) {
+  std::error_code ec;
+  auto target = std::filesystem::weakly_canonical(candidate, ec);
+  if (ec) return false;
+
+  auto base_it = canonical_base.begin();
+  auto target_it = target.begin();
+  auto skip = [](std::filesystem::path::iterator& it, const std::filesystem::path::iterator& end) {
+    while (it != end && (it->empty() || *it == ".")) ++it;
+  };
+  while (true) {
+    skip(base_it, canonical_base.end());
+    skip(target_it, target.end());
+    if (base_it == canonical_base.end()) return true;
+    if (target_it == target.end() || *base_it != *target_it) return false;
+    ++base_it;
+    ++target_it;
+  }
+}
+
 inline bool is_path_within_dir(
     const std::filesystem::path& candidate,
     const std::filesystem::path& base_dir) {
   std::error_code ec;
   auto base = std::filesystem::weakly_canonical(base_dir, ec);
   if (ec) return false;
-  auto target = std::filesystem::weakly_canonical(candidate, ec);
-  if (ec) return false;
-
-  auto collect_parts = [](const std::filesystem::path& p) {
-    std::vector<std::filesystem::path> parts;
-    for (const auto& part : p) {
-      if (!part.empty() && part != ".") {
-        parts.push_back(part);
-      }
-    }
-    return parts;
-  };
-  auto base_parts = collect_parts(base);
-  auto target_parts = collect_parts(target);
-  if (target_parts.size() < base_parts.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < base_parts.size(); ++i) {
-    if (target_parts[i] != base_parts[i]) {
-      return false;
-    }
-  }
-  return true;
+  return is_path_within_canonical_dir(candidate, base);
 }
 
 inline path_segment parse_path_segment(const std::string& path, size_t offset) {
@@ -2579,9 +2582,22 @@ inline void server_t::static_dir(
     const std::string& dir,
     bool listing,
     const std::vector<header>& extra_headers) {
+  // Resolve the served directory once at registration instead of on every
+  // request. If it cannot be resolved yet (e.g. it does not exist), fall back
+  // to resolving it per request.
+  std::error_code base_ec;
+  auto canonical_base = std::filesystem::weakly_canonical(
+      std::filesystem::path(to_wstring(dir)), base_ec);
+  const bool has_canonical_base = !base_ec;
   register_route(route_method::get, path, [&](func_t& func) {
     func.prefix_match = true;
-    func.f_writer = [path, dir, listing, extra_headers](response_writer& resp, request& req) {
+    func.f_writer = [path, dir, listing, extra_headers, canonical_base, has_canonical_base](
+        response_writer& resp, request& req) {
+      auto within_base = [&](const std::filesystem::path& p) {
+        return has_canonical_base
+            ? is_path_within_canonical_dir(p, canonical_base)
+            : is_path_within_dir(p, std::filesystem::path(to_wstring(dir)));
+      };
       auto resolved = resolve_static_path(req.uri, path, dir);
       if (resolved.forbidden) {
         write_status_text_response(resp, 403, extra_headers);
@@ -2594,9 +2610,8 @@ inline void server_t::static_dir(
 
       auto req_path = std::move(resolved.path);
       std::error_code ec;
-      std::filesystem::path base_path(to_wstring(dir));
       std::filesystem::path fs_path(to_wstring(req_path));
-      if (!is_path_within_dir(fs_path, base_path)) {
+      if (!within_base(fs_path)) {
         write_status_text_response(resp, 403, extra_headers);
         return;
       }
@@ -2612,7 +2627,7 @@ inline void server_t::static_dir(
         }
         req_path += "index.html";
         fs_path = std::filesystem::path(to_wstring(req_path));
-        if (!is_path_within_dir(fs_path, base_path)) {
+        if (!within_base(fs_path)) {
           write_status_text_response(resp, 403, extra_headers);
           return;
         }
