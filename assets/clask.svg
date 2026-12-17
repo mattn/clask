@@ -14,7 +14,7 @@
   <path d="M210 120V218L116 386Q100 416 116 434Q128 446 152 446H360Q384 446 396 434Q412 416 396 386L302 218V120Z" fill="#ffffff"/>
   <rect x="186" y="84" width="140" height="40" rx="18" fill="#ffffff"/>
   <!-- liquid -->
-  <path clip-path="url(#body)" fill="#38b6f0"
+  <path clip-path="url(#body)" fill="#8b5cf6"
         d="M80 306Q130 290 180 306T280 306T380 306T480 306V480H80Z"/>
   <!-- ++ -->
   <g stroke="#ffffff" stroke-width="20" stroke-linecap="round" fill="none">
@@ -22,6 +22,6 @@
     <path d="M304 348V404M276 376H332"/>
   </g>
   <!-- bubbles -->
-  <circle cx="268" cy="262" r="11" fill="#38b6f0"/>
-  <circle cx="240" cy="236" r="7" fill="#38b6f0"/>
+  <circle cx="268" cy="262" r="11" fill="#8b5cf6"/>
+  <circle cx="240" cy="236" r="7" fill="#8b5cf6"/>
 </svg>

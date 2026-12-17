@@ -6,5 +6,5 @@
   </clipPath>
   <path d="M25 13V26L12 48Q10 54 16 55H48Q54 54 52 48L39 26V13Z" fill="#ffffff"/>
   <rect x="21" y="8" width="22" height="7" rx="3" fill="#ffffff"/>
-  <rect clip-path="url(#body)" x="0" y="37" width="64" height="27" fill="#38b6f0"/>
+  <rect clip-path="url(#body)" x="0" y="37" width="64" height="27" fill="#8b5cf6"/>
 </svg>
