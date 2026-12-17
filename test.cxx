@@ -2251,6 +2251,9 @@ void test_clask_real_ip() {
   _ok(clask::resolve_client_address("10.244.1.221",
         hs{{"X-Forwarded-For", "203.0.113.7, garbage, 192.168.1.1"}}, config)
       == "192.168.1.1", "malformed hop stops at the last verified trusted address");
+  _ok(clask::resolve_client_address("10.244.1.221",
+        hs{{"X-Forwarded-For", "203.0.113.7, ,192.168.1.1"}}, config)
+      == "203.0.113.7", "empty list elements are skipped");
 
   // dispatch_request exposes the resolved address to handlers.
   int fds[2];

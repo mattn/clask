@@ -2124,7 +2124,8 @@ inline std::string resolve_client_address(
     if (h.first != config.header) continue;
     for (auto entry : split_string(h.second, ',')) {
       trim_string(entry, " \t");
-      hops.push_back(std::move(entry));
+      // Empty list elements are allowed in HTTP and carry no address.
+      if (!entry.empty()) hops.push_back(std::move(entry));
     }
   }
   auto client = peer;
