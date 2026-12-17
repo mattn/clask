@@ -1,3 +1,5 @@
+<img src="assets/clask.svg" alt="clask" width="128" align="right">
+
 # clask
 
 ![C/C++ CI](https://github.com/mattn/clask/workflows/C/C++%20CI/badge.svg)
