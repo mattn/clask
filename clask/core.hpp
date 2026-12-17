@@ -208,11 +208,25 @@ struct server_runtime_state {
   event_loop_wakeup wakeup;
 };
 
+struct ip_network {
+  int family;
+  unsigned char addr[16];
+  int prefix;
+};
+
+// Where to find the client address when the server sits behind proxies.
+// The header is honored only for connections from a trusted proxy.
+struct real_ip_config {
+  std::vector<ip_network> trusted_proxies;
+  std::string header;
+};
+
 struct server_runtime_config {
   unsigned int worker_count;
   size_t accept_queue_limit;
   int socket_timeout_ms;
   size_t max_body_size;
+  real_ip_config real_ip;
 };
 
 struct listen_address {
@@ -626,7 +640,8 @@ inline server_runtime_config resolve_server_runtime_config(
     unsigned int configured_worker_count,
     size_t configured_accept_queue_limit,
     int socket_timeout_ms,
-    size_t max_body_size = default_max_body_size) {
+    size_t max_body_size = default_max_body_size,
+    real_ip_config real_ip = {}) {
   auto worker_count = resolve_worker_count(configured_worker_count);
   return server_runtime_config{
     .worker_count = worker_count,
@@ -635,6 +650,7 @@ inline server_runtime_config resolve_server_runtime_config(
         worker_count),
     .socket_timeout_ms = socket_timeout_ms,
     .max_body_size = max_body_size,
+    .real_ip = std::move(real_ip),
   };
 }
 
@@ -2035,13 +2051,104 @@ inline int func_t::handle(int s, request& req, bool& keep_alive, bool* headers_s
   return code;
 }
 
+inline bool parse_ip_address(const std::string& s, int& family, unsigned char (&out)[16]) {
+  std::memset(out, 0, sizeof(out));
+  if (inet_pton(AF_INET, s.c_str(), out) == 1) {
+    family = AF_INET;
+    return true;
+  }
+  if (inet_pton(AF_INET6, s.c_str(), out) == 1) {
+    family = AF_INET6;
+    return true;
+  }
+  return false;
+}
+
+// Parses "10.0.0.0/8", "fd00::/8" or a bare address (a single host).
+inline std::optional<ip_network> parse_ip_network(const std::string& spec) {
+  auto slash = spec.find('/');
+  ip_network net{};
+  if (!parse_ip_address(spec.substr(0, slash), net.family, net.addr)) {
+    return std::nullopt;
+  }
+  const int max_prefix = net.family == AF_INET ? 32 : 128;
+  net.prefix = max_prefix;
+  if (slash != std::string::npos) {
+    auto bits = spec.substr(slash + 1);
+    if (bits.empty() || bits.size() > 3
+        || bits.find_first_not_of("0123456789") != std::string::npos) {
+      return std::nullopt;
+    }
+    net.prefix = std::stoi(bits);
+    if (net.prefix > max_prefix) {
+      return std::nullopt;
+    }
+  }
+  return net;
+}
+
+inline bool ip_in_network(int family, const unsigned char (&addr)[16], const ip_network& net) {
+  if (family != net.family) return false;
+  int bits = net.prefix;
+  for (int i = 0; bits > 0; i++, bits -= 8) {
+    unsigned char mask = bits >= 8 ? 0xFF : (unsigned char) (0xFF << (8 - bits));
+    if ((addr[i] & mask) != (net.addr[i] & mask)) return false;
+  }
+  return true;
+}
+
+inline bool is_trusted_proxy(const std::string& ip, const std::vector<ip_network>& trusted) {
+  int family;
+  unsigned char addr[16];
+  if (!parse_ip_address(ip, family, addr)) return false;
+  for (const auto& net : trusted) {
+    if (ip_in_network(family, addr, net)) return true;
+  }
+  return false;
+}
+
+// Returns the client address for a request received from peer. When peer is
+// a trusted proxy, the configured header is read from right to left, skipping
+// trusted proxies, and the first other address is used. Anything malformed
+// falls back to the last address that was verified.
+inline std::string resolve_client_address(
+    const std::string& peer,
+    const std::vector<header>& headers,
+    const real_ip_config& config) {
+  if (config.header.empty() || config.trusted_proxies.empty()
+      || !is_trusted_proxy(peer, config.trusted_proxies)) {
+    return peer;
+  }
+  std::vector<std::string> hops;
+  for (const auto& h : headers) {
+    if (h.first != config.header) continue;
+    for (auto entry : split_string(h.second, ',')) {
+      trim_string(entry, " \t");
+      hops.push_back(std::move(entry));
+    }
+  }
+  auto client = peer;
+  for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+    int family;
+    unsigned char addr[16];
+    if (!parse_ip_address(*it, family, addr)) break;
+    client = *it;
+    if (!is_trusted_proxy(client, config.trusted_proxies)) break;
+  }
+  return client;
+}
+
 template <typename MatchFn>
 inline bool dispatch_request(
     MatchFn&& match_fn,
     int s,
-    const std::string& remote,
+    const std::string& peer,
     request& req,
-    bool& keep_alive) {
+    bool& keep_alive,
+    const real_ip_config* real_ip = nullptr) {
+  const auto remote = real_ip != nullptr
+      ? resolve_client_address(peer, req.headers, *real_ip)
+      : peer;
   if (!match_fn(req.method, req.uri, [&](const func_t& fn, const std::vector<std::string>& args) {
     req.args = args;
     req.remote_addr = remote;
@@ -2087,7 +2194,8 @@ inline bool handle_connection_request(
     int socket_timeout_ms,
     MatchFn&& match_fn,
     bool configure_timeout = true,
-    size_t max_body_size = default_max_body_size) {
+    size_t max_body_size = default_max_body_size,
+    const real_ip_config* real_ip = nullptr) {
   if (configure_timeout && (!set_socket_timeout(s, SO_RCVTIMEO, socket_timeout_ms)
       || !set_socket_timeout(s, SO_SNDTIMEO, socket_timeout_ms))) {
     closesocket(s);
@@ -2125,7 +2233,8 @@ inline bool handle_connection_request(
       s,
       remote,
       req,
-      keep_alive);
+      keep_alive,
+      real_ip);
   if (!keep_alive) {
     closesocket(s);
   }
@@ -2148,6 +2257,8 @@ private:
   size_t accept_queue_limit_;
   int socket_timeout_ms_;
   size_t max_body_size_;
+  std::vector<ip_network> trusted_proxies_;
+  std::string real_ip_header_;
   node& route_tree(route_method);
   const node& route_tree(route_method) const;
   template <typename Functor>
@@ -2183,10 +2294,14 @@ void QUERY(const std::string&, const functor_ ## name);
   server_t&& socket_timeout(int) &&;
   server_t& max_body_size(size_t) &;
   server_t&& max_body_size(size_t) &&;
+  server_t& trusted_proxies(const std::vector<std::string>&) &;
+  server_t&& trusted_proxies(const std::vector<std::string>&) &&;
+  server_t& real_ip_header(const std::string&) &;
+  server_t&& real_ip_header(const std::string&) &&;
   void run(const std::string&);
   void run(int);
   logger log;
-  server_t() : get_routes_{}, post_routes_{}, query_routes_{}, worker_count_{0}, accept_queue_limit_{0}, socket_timeout_ms_{keep_alive_timeout_ms}, max_body_size_{default_max_body_size} {}
+  server_t() : get_routes_{}, post_routes_{}, query_routes_{}, worker_count_{0}, accept_queue_limit_{0}, socket_timeout_ms_{keep_alive_timeout_ms}, max_body_size_{default_max_body_size}, trusted_proxies_{}, real_ip_header_{"X-Forwarded-For"} {}
 #ifdef CLASK_TEST
   bool test_match(const std::string&, const std::string&, const std::function<void(const func_t& fn, const std::vector<std::string>&)>&) const;
 #endif
@@ -2354,7 +2469,7 @@ inline bool server_t::handle_connection_socket(
           return false;
         }
         return match(*parsed_method, path, fn);
-      }, false, config.max_body_size);
+      }, false, config.max_body_size, &config.real_ip);
 }
 
 #ifdef CLASK_TEST
@@ -2999,6 +3114,36 @@ inline server_t&& server_t::max_body_size(size_t v) && {
   return std::move(*this);
 }
 
+inline server_t& server_t::trusted_proxies(const std::vector<std::string>& specs) & {
+  std::vector<ip_network> nets;
+  for (const auto& spec : specs) {
+    auto net = parse_ip_network(spec);
+    if (!net) {
+      throw std::invalid_argument("trusted_proxies: invalid address: " + spec);
+    }
+    nets.push_back(*net);
+  }
+  trusted_proxies_ = std::move(nets);
+  return *this;
+}
+
+inline server_t&& server_t::trusted_proxies(const std::vector<std::string>& specs) && {
+  trusted_proxies(specs);
+  return std::move(*this);
+}
+
+inline server_t& server_t::real_ip_header(const std::string& name) & {
+  auto key = name;
+  camelize(key);
+  real_ip_header_ = std::move(key);
+  return *this;
+}
+
+inline server_t&& server_t::real_ip_header(const std::string& name) && {
+  real_ip_header(name);
+  return std::move(*this);
+}
+
 inline void server_t::_run(const std::string& host, int port = 8080) {
   initialize_network_runtime();
   prepare_handler_trees(get_routes_, post_routes_, query_routes_);
@@ -3008,7 +3153,11 @@ inline void server_t::_run(const std::string& host, int port = 8080) {
       worker_count_,
       accept_queue_limit_,
       socket_timeout_ms_,
-      max_body_size_);
+      max_body_size_,
+      real_ip_config{
+        .trusted_proxies = trusted_proxies_,
+        .header = real_ip_header_,
+      });
   server_runtime_state runtime;
 
   run_server_event_loop(

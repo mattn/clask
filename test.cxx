@@ -2211,6 +2211,63 @@ void test_clask_response_header_crlf_and_sse() {
   }
 }
 
+void test_clask_real_ip() {
+  _ok(clask::parse_ip_network("10.0.0.0/8").has_value(), "parse IPv4 CIDR");
+  _ok(clask::parse_ip_network("10.1.2.3").has_value(), "parse bare IPv4 address");
+  _ok(clask::parse_ip_network("fd00::/8").has_value(), "parse IPv6 CIDR");
+  _ok(!clask::parse_ip_network("10.0.0.0/33").has_value(), "reject IPv4 prefix over 32");
+  _ok(!clask::parse_ip_network("10.0.0.0/").has_value(), "reject empty prefix");
+  _ok(!clask::parse_ip_network("10.0.0.0/-1").has_value(), "reject negative prefix");
+  _ok(!clask::parse_ip_network("example.com").has_value(), "reject host name");
+
+  clask::real_ip_config config{
+    .trusted_proxies = {
+      *clask::parse_ip_network("10.244.0.0/16"),
+      *clask::parse_ip_network("192.168.1.1"),
+    },
+    .header = "Cf-Connecting-Ip",
+  };
+  using hs = std::vector<clask::header>;
+  _ok(clask::resolve_client_address("10.244.1.221", hs{{"Cf-Connecting-Ip", "203.0.113.7"}}, config)
+      == "203.0.113.7", "use header from trusted proxy");
+  _ok(clask::resolve_client_address("198.51.100.1", hs{{"Cf-Connecting-Ip", "203.0.113.7"}}, config)
+      == "198.51.100.1", "ignore header from untrusted peer");
+  _ok(clask::resolve_client_address("10.244.1.221", hs{}, config)
+      == "10.244.1.221", "keep peer when header is missing");
+  _ok(clask::resolve_client_address("10.244.1.221", hs{{"Cf-Connecting-Ip", "not-an-ip"}}, config)
+      == "10.244.1.221", "keep peer when header is malformed");
+  _ok(clask::resolve_client_address("10.244.1.221", hs{{"X-Forwarded-For", "203.0.113.7"}}, config)
+      == "10.244.1.221", "only the configured header is used");
+  _ok(clask::resolve_client_address("10.244.1.221", hs{{"Cf-Connecting-Ip", "2001:db8::1"}}, config)
+      == "2001:db8::1", "accept IPv6 client address");
+
+  config.header = "X-Forwarded-For";
+  _ok(clask::resolve_client_address("10.244.1.221",
+        hs{{"X-Forwarded-For", "1.1.1.1, 203.0.113.7, 192.168.1.1"}}, config)
+      == "203.0.113.7", "skip trusted hops from the right and ignore forged left entries");
+  _ok(clask::resolve_client_address("10.244.1.221",
+        hs{{"X-Forwarded-For", "1.1.1.1"}, {"X-Forwarded-For", "203.0.113.7"}}, config)
+      == "203.0.113.7", "repeated headers are read as one list");
+  _ok(clask::resolve_client_address("10.244.1.221",
+        hs{{"X-Forwarded-For", "203.0.113.7, garbage, 192.168.1.1"}}, config)
+      == "192.168.1.1", "malformed hop stops at the last verified trusted address");
+
+  // dispatch_request exposes the resolved address to handlers.
+  int fds[2];
+  if (!make_socket_pair(fds)) return;
+  clask::func_t fn{};
+  std::string seen;
+  fn.f_string = [&](clask::request& req) { seen = req.remote_addr; return "ok"; };
+  clask::request req("GET", "/", "/", {}, {{"X-Forwarded-For", "203.0.113.7"}}, "");
+  bool keep_alive = false;
+  clask::dispatch_request(
+      [&](const std::string&, const std::string&, const auto& cb) { cb(fn, {}); return true; },
+      fds[1], "10.244.1.221", req, keep_alive, &config);
+  closesocket(fds[1]);
+  closesocket(fds[0]);
+  _ok(seen == "203.0.113.7", "handler sees resolved client address");
+}
+
 void test_clask_proxy_security() {
   for (const auto& bad : {
       "/api/..;/secret",
@@ -2312,5 +2369,6 @@ int main() {
   subtest("test_clask_protocol_hardening", test_clask_protocol_hardening);
   subtest("test_clask_response_header_crlf_and_sse", test_clask_response_header_crlf_and_sse);
   subtest("test_clask_proxy_security", test_clask_proxy_security);
+  subtest("test_clask_real_ip", test_clask_real_ip);
   return done_testing();
 }
