@@ -68,6 +68,24 @@ auto s = clask::server()
   still has unread data makes the kernel send `RST` and the client would lose the
   response that was just written.
 
+### Client address behind a proxy
+
+When clask runs behind a reverse proxy or tunnel (e.g. Cloudflare Tunnel), the socket
+peer is the proxy. List the proxies you trust and the header that carries the client
+address; `req.remote_addr` and the access log then show the real client:
+
+```cpp
+auto s = clask::server()
+  .trusted_proxies({"10.244.0.0/16"})
+  .real_ip_header("CF-Connecting-IP");  // default: X-Forwarded-For
+```
+
+The header is honored only when the connection comes from a trusted proxy, so other
+clients cannot spoof their address. For a list header such as `X-Forwarded-For`, entries
+are read from the right, skipping trusted proxies, and the first other address is used.
+`example/file` exposes the same settings as `-trusted-proxy` (comma-separated) and
+`-real-ip-header`.
+
 The current worker-pool runtime supports HTTP keep-alive by routing only readable sockets to workers. Idle keep-alive connections stay in the event loop instead of occupying one worker thread each.
 
 Reasonable defaults are used when these values are left unset:
