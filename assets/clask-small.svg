@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>clask</title>
+  <rect width="64" height="64" rx="14" fill="#145fae"/>
+  <clipPath id="body">
+    <path d="M25 13V26L12 48Q10 54 16 55H48Q54 54 52 48L39 26V13Z"/>
+  </clipPath>
+  <path d="M25 13V26L12 48Q10 54 16 55H48Q54 54 52 48L39 26V13Z" fill="#ffffff"/>
+  <rect x="21" y="8" width="22" height="7" rx="3" fill="#ffffff"/>
+  <rect clip-path="url(#body)" x="0" y="37" width="64" height="27" fill="#38b6f0"/>
+</svg>
